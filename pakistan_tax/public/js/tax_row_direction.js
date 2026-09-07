@@ -29,6 +29,18 @@ erpnext.taxes_and_totals.prototype.add_taxes_from_item_tax_template = function (
 		return native_add_taxes_from_item_tax_template.call(this, item_tax_map);
 	}
 
+	// pk_is_tax_invoice = 0 means "no Pakistan tax engine involvement at
+	// all" (§3.9) — including this native fetch, which otherwise runs
+	// straight off the item's Item Tax Template with no awareness of the
+	// flag. Skip adding anything rather than add-then-clean-up server-side,
+	// so an Import-type Purchase Invoice never shows a tax row to begin
+	// with (see resolution.py::enforce_import_tax_invoice_flag /
+	// strip_when_not_tax_invoice for the server-side guarantee that covers
+	// API-created docs this client code never touches).
+	if (!this.frm.doc.pk_is_tax_invoice) {
+		return;
+	}
+
 	const wrong_direction = own_direction === "input" ? "output" : "input";
 	const company = this.frm.doc.company;
 	const direction_accounts = (frappe.boot.pakistan_tax_direction_accounts || {})[company];
