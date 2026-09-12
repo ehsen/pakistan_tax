@@ -149,6 +149,7 @@ doc_events = {
 		],
 		"validate": [
 			"pakistan_tax.transactions.resolution.cleanup_stray_zero_tax_rows",
+			"pakistan_tax.transactions.resolution.reconcile_ad_hoc_tax_rows",
 			"pakistan_tax.transactions.line_taxes.update_line_tax_fields",
 		],
 		"before_submit": [
@@ -170,6 +171,7 @@ doc_events = {
 		],
 		"validate": [
 			"pakistan_tax.transactions.resolution.cleanup_stray_zero_tax_rows",
+			"pakistan_tax.transactions.resolution.reconcile_ad_hoc_tax_rows",
 			"pakistan_tax.transactions.line_taxes.update_line_tax_fields",
 			"pakistan_tax.transactions.supplier_tax_reconciliation.reconcile_supplier_tax",
 		],

@@ -219,6 +219,7 @@ def _reconcile_ad_hoc_tax_rows(doc):
 	# only exist on Purchase Taxes and Charges, not Sales
 	incomplete = [row for row in doc.taxes
 		if not row.get("charge_type") or not row.get("description")
+		or not row.get("pk_tax_category")
 		or (is_purchase and (not row.get("category") or not row.get("add_deduct_tax")))]
 	if not incomplete:
 		return
@@ -278,3 +279,27 @@ def resolve_templates(doc, method=None):
 				row.pk_sro_item_serial = app.sro_item_serial
 
 	_reconcile_ad_hoc_tax_rows(doc)
+
+
+def reconcile_ad_hoc_tax_rows(doc, method=None):
+	"""validate, after the controller's own calculate_taxes_and_totals has
+	already run once — the before_validate call inside resolve_templates()
+	filters doc.taxes too early to catch rows core adds later from the same
+	save. That gap is real whenever an item's only route to its tax template
+	is pakistan_tax's own FBR Transaction Type fallback (_from_transaction_type):
+	the browser's plain client-side item-tax fetch can't see that fallback,
+	so doc.taxes reaches the server empty, and if the company also has no
+	Purchase/Sales header template (_apply_header_template no-ops too),
+	AccountsController.set_taxes_and_charges() still sees an empty doc.taxes
+	and calls append_taxes_from_item_tax_template() — which appends one row
+	per account key in the item's tax map with zero directional awareness.
+	A template that legitimately carries both the Output and Input account
+	for the same rate gets both appended. Re-running the same directional
+	filter here, after that point, catches what the before_validate call
+	could not."""
+	if not doc.get("pk_is_tax_invoice"):
+		return
+	before = len(doc.get("taxes") or [])
+	_reconcile_ad_hoc_tax_rows(doc)
+	if len(doc.get("taxes") or []) != before:
+		doc.calculate_taxes_and_totals()
