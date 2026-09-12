@@ -66,7 +66,12 @@ def run_tax_update_sync(company, requested_by=None):
 		_finish(company, requested_by, "Failed", frappe.get_traceback())
 		return
 
-	_finish(company, requested_by, "Success", _summarize_sync(out))
+	# individual failed HTTP calls inside sync_rates/sync_sro_chain don't raise
+	# — they're already logged there via frappe.log_error — but a run that hit
+	# some must never come back looking identical to a clean run
+	error_count = len(out["rates"].get("errors", [])) + len(out["sro"].get("errors", []))
+	status = "Success (Partial Errors)" if error_count else "Success"
+	_finish(company, requested_by, status, _summarize_sync(out))
 
 
 def _finish(company, requested_by, status, summary):
@@ -84,8 +89,10 @@ def _finish(company, requested_by, status, summary):
 
 def _notify(user, company, status, summary):
 	subject = (
-		_("FBR tax updates fetched for {0}").format(company) if status == "Success"
-		else _("FBR tax update fetch failed for {0}").format(company)
+		_("FBR tax update fetch failed for {0}").format(company) if status == "Failed"
+		else _("FBR tax updates fetched for {0} — some FBR calls failed, see Error Log").format(company)
+		if status == "Success (Partial Errors)"
+		else _("FBR tax updates fetched for {0}").format(company)
 	)
 	frappe.get_doc({
 		"doctype": "Notification Log",
@@ -112,4 +119,10 @@ def _summarize_sync(out):
 	itt = out.get("tax_config", {}).get("item_tax_templates", {})
 	if itt:
 		parts.append(f"item tax templates: +{itt.get('created', 0)}")
+
+	error_count = (len(out.get("rates", {}).get("errors", []))
+		+ len(out.get("sro", {}).get("errors", [])))
+	if error_count:
+		parts.append(f"{error_count} FBR API call(s) failed — see Error Log")
+
 	return "Tax updates fetched — " + ", ".join(parts) if parts else "Tax updates fetched."

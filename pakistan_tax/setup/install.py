@@ -5,6 +5,8 @@ All custom fields this app needs live here (created via after_install /
 after_migrate) so nothing exists only in a site database.
 """
 
+import json
+
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
@@ -168,9 +170,9 @@ def _line_tax_fields():
 		{"fieldname": "pk_tax_section", "fieldtype": "Section Break",
 			"label": "Pakistan Tax", "insert_after": "amount", "collapsible": 0},
 		{"fieldname": "pk_st_rate", "fieldtype": "Float", "label": "ST Rate (%)",
-			"insert_after": "pk_tax_section"},
+			"insert_after": "pk_tax_section", "in_list_view": 1, "columns": 1},
 		{"fieldname": "pk_st_amount", "fieldtype": "Currency", "label": "ST Amount",
-			"options": "currency", "insert_after": "pk_st_rate", "in_list_view": 0,
+			"options": "currency", "insert_after": "pk_st_rate", "in_list_view": 1,
 			"columns": 1},
 		{"fieldname": "pk_further_tax_rate", "fieldtype": "Float",
 			"label": "Further Tax Rate (%)", "insert_after": "pk_st_amount"},
@@ -186,7 +188,7 @@ def _line_tax_fields():
 			"insert_after": "pk_advance_tax_rate"},
 		{"fieldname": "pk_total_incl_tax", "fieldtype": "Currency",
 			"label": "Total Incl. Tax", "options": "currency",
-			"insert_after": "pk_advance_tax_amount", "columns": 1},
+			"insert_after": "pk_advance_tax_amount", "in_list_view": 1, "columns": 1},
 	]
 	for f in fields:
 		f["module"] = MODULE
@@ -194,6 +196,17 @@ def _line_tax_fields():
 			f["read_only"] = 1
 			f["no_copy"] = 1
 	return fields
+
+
+def _hs_code_field():
+	"""HS Code shown on the invoice line for FBR reporting — always fetched
+	from Item.customs_tariff_number, never entered by hand at row level."""
+	return [
+		{"fieldname": "pk_hs_code", "fieldtype": "Data", "label": "HS Code",
+			"insert_after": "item_name", "fetch_from": "item_code.customs_tariff_number",
+			"fetch_if_empty": 1, "read_only": 1, "in_list_view": 1, "columns": 2,
+			"module": MODULE},
+	]
 
 
 def _supplier_tax_fields():
@@ -238,8 +251,8 @@ def _row_fbr_fields():
 				"authority-wise reporting — never edited directly."},
 		{"fieldname": "pk_fbr_transaction_type", "fieldtype": "Link",
 			"options": "FBR Transaction Type", "label": "FBR Transaction Type",
-			"insert_after": "pk_tax_authority", "fetch_from": "item_code.pk_fbr_transaction_type",
-			"fetch_if_empty": 1},
+			"insert_after": "pk_total_incl_tax", "fetch_from": "item_code.pk_fbr_transaction_type",
+			"fetch_if_empty": 1, "in_list_view": 1, "columns": 2},
 		{"fieldname": "pk_sro_schedule", "fieldtype": "Link", "options": "FBR SRO",
 			"label": "SRO Schedule", "insert_after": "pk_fbr_transaction_type"},
 		{"fieldname": "pk_sro_item_serial", "fieldtype": "Data",
@@ -339,25 +352,34 @@ def _invoice_header_fields(is_sales):
 	return fields
 
 
-CUSTOM_FIELDS["Sales Invoice Item"] = _line_tax_fields() + _row_fbr_fields()
+CUSTOM_FIELDS["Sales Invoice Item"] = (
+	_hs_code_field() + _line_tax_fields() + _row_fbr_fields())
 CUSTOM_FIELDS["Purchase Invoice Item"] = (
-	_line_tax_fields() + _row_fbr_fields() + _supplier_tax_fields())
+	_hs_code_field() + _line_tax_fields() + _row_fbr_fields() + _supplier_tax_fields())
 CUSTOM_FIELDS["Sales Invoice"] = _invoice_header_fields(True)
 CUSTOM_FIELDS["Purchase Invoice"] = _invoice_header_fields(False)
 CUSTOM_FIELDS["Customer"] = _party_status_fields("tax_id")
 CUSTOM_FIELDS["Supplier"] = _party_status_fields("tax_id")
 CUSTOM_FIELDS["Item"] = [
+	# Lives in the native "Tax" tab (item_tax_section_break), not a tab of its
+	# own — customs_tariff_number is repositioned here too, as the first field,
+	# via a Property Setter (see _relocate_customs_tariff_number_to_tax_tab).
 	{"fieldname": "pk_fbr_section", "fieldtype": "Section Break", "label": "FBR",
-		"insert_after": "customs_tariff_number", "collapsible": 1},
+		"insert_after": "customs_tariff_number"},
 	{"fieldname": "pk_fbr_transaction_type", "fieldtype": "Link",
 		"options": "FBR Transaction Type", "label": "FBR Transaction Type",
-		"insert_after": "pk_fbr_section"},
+		"insert_after": "pk_fbr_section",
+		"description": "Selecting this requires Customs Tariff Number to be set."},
+	{"fieldname": "pk_fbr_col1", "fieldtype": "Column Break",
+		"insert_after": "pk_fbr_transaction_type"},
 	{"fieldname": "pk_retail_price", "fieldtype": "Currency",
-		"label": "Retail Price (3rd Schedule)", "insert_after": "pk_fbr_transaction_type"},
+		"label": "Retail Price (3rd Schedule)", "insert_after": "pk_fbr_col1"},
 	{"fieldname": "pk_fixed_notified_value", "fieldtype": "Currency",
 		"label": "Fixed Notified Value", "insert_after": "pk_retail_price"},
+	{"fieldname": "pk_fbr_col2", "fieldtype": "Column Break",
+		"insert_after": "pk_fixed_notified_value"},
 	{"fieldname": "pk_sro_schedule", "fieldtype": "Link", "options": "FBR SRO",
-		"label": "Default SRO Schedule", "insert_after": "pk_fixed_notified_value"},
+		"label": "Default SRO Schedule", "insert_after": "pk_fbr_col2"},
 	{"fieldname": "pk_sro_item_serial", "fieldtype": "Data",
 		"label": "Default SRO Item Serial", "insert_after": "pk_sro_schedule"},
 ]
@@ -466,9 +488,102 @@ def _ensure_customs_tariff_number_description_length():
 	frappe.db.updatedb("Customs Tariff Number")
 
 
+def _relocate_customs_tariff_number_to_tax_tab():
+	"""customs_tariff_number ships as a core field under Foreign Trade Details
+	(Variants tab), but it's the first thing to fill in when configuring FBR
+	tax on an item — the rest of the FBR fields (pk_fbr_section onward) key
+	off it, via their own insert_after chain starting at this field.
+
+	A Property Setter on a *standard* field's own "insert_after" property is
+	silently ignored by Meta.sort_fields() — that shortcut only applies to
+	custom fields; standard fields keep the position baked into the doctype's
+	own field list no matter what "insert_after" says. The only thing
+	sort_fields() honors for reordering standard fields is a DocType-level
+	"field_order" Property Setter (what Customize Form itself writes when you
+	drag a field in the UI) — so that's what actually has to be set here.
+
+	Also make it mandatory the moment an FBR Transaction Type is chosen on
+	the item, since FBR reporting/HS-code payloads need it whenever tax is
+	being resolved."""
+	frappe.clear_cache(doctype="Item")
+	meta = frappe.get_meta("Item", cached=False)
+	order = [df.fieldname for df in meta.fields]
+
+	move_block = [
+		"customs_tariff_number", "pk_fbr_section", "pk_fbr_transaction_type",
+		"pk_fbr_col1", "pk_retail_price", "pk_fixed_notified_value",
+		"pk_fbr_col2", "pk_sro_schedule", "pk_sro_item_serial",
+	]
+	move_block = [f for f in move_block if f in order]
+	order = [f for f in order if f not in move_block]
+	anchor = order.index("item_tax_section_break") + 1
+	new_order = order[:anchor] + move_block + order[anchor:]
+
+	existing = frappe.db.get_value("Property Setter",
+		{"doc_type": "Item", "property": "field_order"}, "value")
+	if existing != json.dumps(new_order):
+		frappe.db.delete("Property Setter",
+			{"doc_type": "Item", "property": "field_order"})
+		frappe.make_property_setter({
+			"doctype": "Item",
+			"doctype_or_field": "DocType",
+			"property": "field_order",
+			"value": json.dumps(new_order),
+			"property_type": "Small Text",
+		}, ignore_validate=True, module=MODULE)
+	frappe.clear_cache(doctype="Item")
+
+	if not frappe.db.exists("Property Setter",
+			"Item-customs_tariff_number-mandatory_depends_on"):
+		frappe.make_property_setter({
+			"doctype": "Item",
+			"fieldname": "customs_tariff_number",
+			"property": "mandatory_depends_on",
+			"value": "eval:doc.pk_fbr_transaction_type",
+			"property_type": "Code",
+		}, ignore_validate=True, module=MODULE)
+
+	# cruft from an earlier attempt that set insert_after directly on the
+	# standard field — inert (sort_fields ignores it) but stale, remove it
+	frappe.db.delete("Property Setter",
+		{"doc_type": "Item", "field_name": "customs_tariff_number",
+			"property": "insert_after"})
+
+
+def _remove_pk_fbr_tab():
+	"""Cleanup for sites migrated before the FBR fields moved from their own
+	Item tab into the native Tax tab — create_custom_fields only adds/updates
+	fields still listed in CUSTOM_FIELDS, it never deletes ones dropped from
+	the list, so the now-unused tab break has to be removed explicitly."""
+	if frappe.db.exists("Custom Field", {"dt": "Item", "fieldname": "pk_fbr_tab"}):
+		frappe.delete_doc("Custom Field", "Item-pk_fbr_tab",
+			ignore_permissions=True, force=True)
+
+
+def _ensure_item_name_in_list_view():
+	"""item_name ships as a core field but is not shown in the item grid by
+	default. FBR line-item review needs it visible alongside HS Code, rate,
+	tax and FBR fields — toggle via a Property Setter rather than touching
+	the core doctype."""
+	for doctype in ("Sales Invoice Item", "Purchase Invoice Item"):
+		if frappe.db.exists("Property Setter",
+			{"doc_type": doctype, "field_name": "item_name", "property": "in_list_view"}):
+			continue
+		frappe.make_property_setter({
+			"doctype": doctype,
+			"fieldname": "item_name",
+			"property": "in_list_view",
+			"value": "1",
+			"property_type": "Check",
+		}, ignore_validate=True, module=MODULE)
+
+
 def after_install():
 	create_custom_fields(CUSTOM_FIELDS, ignore_validate=True)
 	_ensure_customs_tariff_number_description_length()
+	_relocate_customs_tariff_number_to_tax_tab()
+	_remove_pk_fbr_tab()
+	_ensure_item_name_in_list_view()
 
 	from pakistan_tax.fbr.sync import sync_hs_codes
 	sync_hs_codes()
@@ -485,6 +600,9 @@ def after_migrate():
 	# shipped in a later version of the app, on every migrate
 	create_custom_fields(CUSTOM_FIELDS, ignore_validate=True)
 	_ensure_customs_tariff_number_description_length()
+	_relocate_customs_tariff_number_to_tax_tab()
+	_remove_pk_fbr_tab()
+	_ensure_item_name_in_list_view()
 
 	from pakistan_tax.fbr.sync import sync_hs_codes
 	sync_hs_codes()

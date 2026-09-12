@@ -88,7 +88,7 @@
    "fieldname": "last_sync_status",
    "fieldtype": "Select",
    "label": "Last Sync Status",
-   "options": "\nSuccess\nFailed\nSkipped (Disabled)",
+   "options": "\nSuccess\nSuccess (Partial Errors)\nFailed\nSkipped (Disabled)",
    "read_only": 1
   },
   {
