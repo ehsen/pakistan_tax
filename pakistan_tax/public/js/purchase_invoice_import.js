@@ -35,7 +35,9 @@ frappe.ui.form.on("Purchase Invoice", {
 		}
 	},
 	refresh(frm) {
-		if (frm.doc.custom_purchase_invoice_type === "Import" && frm.doc.pk_is_tax_invoice) {
+		// drafts only: a submitted invoice can't change, and setting the flag there only marks
+		// it "Not Saved" and re-runs the totals (older import invoices still carry the flag)
+		if (frm.doc.docstatus === 0 && frm.doc.custom_purchase_invoice_type === "Import" && frm.doc.pk_is_tax_invoice) {
 			frm.set_value("pk_is_tax_invoice", 0);
 		}
 	},
