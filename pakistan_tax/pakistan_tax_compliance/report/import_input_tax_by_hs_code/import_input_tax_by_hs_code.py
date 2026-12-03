@@ -28,8 +28,9 @@ REQUIRED_COLUMNS = [
 def execute(filters=None):
 	filters = filters or {}
 	columns = [
-		{"label": "LCV", "fieldname": "lcv", "fieldtype": "Link",
-			"options": "Landed Cost Voucher", "width": 150},
+		{"label": "Voucher Type", "fieldname": "voucher_type", "width": 130, "hidden": 1},
+		{"label": "Voucher", "fieldname": "lcv", "fieldtype": "Dynamic Link",
+			"options": "voucher_type", "width": 150},
 		{"label": "GD No", "fieldname": "gd_no", "width": 120},
 		{"label": "Date", "fieldname": "posting_date", "fieldtype": "Date", "width": 95},
 		{"label": "Item", "fieldname": "item_code", "fieldtype": "Link",
@@ -49,29 +50,37 @@ def execute(filters=None):
 			)
 			return columns, []
 
-	conditions = ("lcv.docstatus = 1 and lcv.custom_landed_cost_voucher_type = 'Import'")
 	values = {}
-	if filters.get("company"):
-		conditions += " and lcv.company = %(company)s"
-		values["company"] = filters["company"]
-	if filters.get("from_date"):
-		conditions += " and lcv.posting_date >= %(from_date)s"
-		values["from_date"] = filters["from_date"]
-	if filters.get("to_date"):
-		conditions += " and lcv.posting_date <= %(to_date)s"
-		values["to_date"] = filters["to_date"]
+	lcv_conditions = ["v.docstatus = 1", "v.custom_landed_cost_voucher_type = 'Import'"]
+	gd_conditions = ["v.docstatus = 1"]
+	for key, condition in (("company", "v.company = %(company)s"), ("from_date", "v.posting_date >= %(from_date)s"),
+			("to_date", "v.posting_date <= %(to_date)s")):
+		if filters.get(key):
+			lcv_conditions.append(condition)
+			gd_conditions.append(condition)
+			values[key] = filters[key]
 
-	data = frappe.db.sql(f"""
-		select lcv.name as lcv, imp.gd_no as gd_no, lcv.posting_date,
-			lci.item_code, item.customs_tariff_number as hs_code,
-			lci.qty,
-			lci.custom_stamnt as st, lci.custom_ast as ast, lci.custom_it as it
-		from `tabLanded Cost Voucher` lcv
-		join `tabLanded Cost Item` lci on lci.parent = lcv.name
-		left join `tabItem` item on item.name = lci.item_code
-		left join `tabImportDoc` imp on imp.name = lcv.custom_import_document
-		where {conditions}
-		order by lcv.posting_date, lcv.name, lci.idx
-	""", values, as_dict=True)
+	query = f"""
+		select v.name as lcv, 'Landed Cost Voucher' as voucher_type, imp.gd_no as gd_no, v.posting_date,
+			i.item_code, item.customs_tariff_number as hs_code, i.qty,
+			i.custom_stamnt as st, i.custom_ast as ast, i.custom_it as it, i.idx
+		from `tabLanded Cost Voucher` v
+		join `tabLanded Cost Item` i on i.parent = v.name
+		left join `tabItem` item on item.name = i.item_code
+		left join `tabImportDoc` imp on imp.name = v.custom_import_document
+		where {" and ".join(lcv_conditions)}
+	"""
+	if frappe.db.table_exists("Goods Declaration"):
+		# the HS code as declared on the GD
+		query += f"""
+		union all
+		select v.name, 'Goods Declaration', v.gd_no, v.posting_date,
+			i.item_code, l.hs_code, i.qty, i.sales_tax, i.ast, i.income_tax, i.idx
+		from `tabGoods Declaration` v
+		join `tabGD Item` i on i.parent = v.name
+		left join `tabGD HS Line` l on l.parent = v.name and l.idx = i.line_no
+		where {" and ".join(gd_conditions)}
+		"""
+	data = frappe.db.sql(query + " order by posting_date, lcv, idx", values, as_dict=True)
 
 	return columns, data

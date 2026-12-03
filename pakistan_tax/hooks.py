@@ -194,6 +194,10 @@ doc_events = {
 		"on_submit": "pakistan_tax.tax_ledger.import_posting.on_lcv_submit",
 		"on_cancel": "pakistan_tax.tax_ledger.posting.on_voucher_cancel",
 	},
+	"Goods Declaration": {
+		"on_submit": "pakistan_tax.tax_ledger.import_posting.on_goods_declaration_submit",
+		"on_cancel": "pakistan_tax.tax_ledger.posting.on_voucher_cancel",
+	},
 }
 
 # Scheduled Tasks

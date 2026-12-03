@@ -2,7 +2,7 @@
 // Import-type Purchase Invoices are never tax invoices (§3.9 — a foreign
 // supplier doesn't charge Pakistani sales tax on the commercial invoice
 // itself; that ST is captured separately at the customs stage via the
-// Landed Cost Voucher, see tax_ledger/import_posting.py). This mirrors
+// Goods Declaration or the older Import Landed Cost Voucher, see tax_ledger/import_posting.py). This mirrors
 // resolution.py::enforce_import_tax_invoice_flag /
 // strip_when_not_tax_invoice on the client so the tax row never shows up
 // in the first place instead of appearing and vanishing on save — the

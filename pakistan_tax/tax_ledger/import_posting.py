@@ -1,5 +1,6 @@
 # Copyright (c) 2026, SpotLedger
-"""Tax Ledger Entry posting for import-stage taxes (Landed Cost Voucher).
+"""Tax Ledger Entry posting for import-stage taxes (Goods Declaration, and the
+older "Import" Landed Cost Voucher).
 
 Deliberately independent of importmanager: this reacts to "Landed Cost
 Voucher", a core ERPNext doctype, and reads its custom fields defensively
@@ -36,9 +37,6 @@ def on_lcv_submit(doc, method=None):
 	items = doc.get("items") or []
 	st_total = sum(flt(row.get("custom_stamnt")) + flt(row.get("custom_ast")) for row in items)
 	it_total = sum(flt(row.get("custom_it")) for row in items)
-	if not st_total and not it_total:
-		return
-
 	# Customs-assessed value is always populated (calculate_assessed_value()
 	# runs unconditionally, even under Manual Data Entry) so it's the one
 	# reliable stored base to report as "taxable amount" here. It is the
@@ -46,13 +44,28 @@ def on_lcv_submit(doc, method=None):
 	# intermediate figure is never persisted) — informational only, nothing
 	# downstream computes off it.
 	taxable_amount = sum(flt(row.get("custom_base_assessed_value")) for row in items)
+	_post_import_taxes(doc, doc.get("custom_import_document"), st_total, it_total, taxable_amount)
 
-	import_doc_name = doc.get("custom_import_document")
+
+def on_goods_declaration_submit(doc, method=None):
+	"""Goods Declaration (importmanager) carries the same import-stage taxes."""
+	items = doc.get("items") or []
+	st_total = sum(flt(row.get("sales_tax")) + flt(row.get("ast")) for row in items)
+	it_total = sum(flt(row.get("income_tax")) for row in items)
+	taxable_amount = sum(flt(row.get("assessed_value")) for row in items)
+	_post_import_taxes(doc, doc.get("import_document"), st_total, it_total, taxable_amount, doc.get("gd_no"))
+
+
+def _post_import_taxes(doc, import_doc_name, st_total, it_total, taxable_amount, declared_gd_no=None):
+	if not st_total and not it_total:
+		return
+
 	gd_no = supplier = None
 	if import_doc_name:
 		gd_no, supplier = frappe.db.get_value(
 			"ImportDoc", import_doc_name, ["gd_no", "supplier"]
 		) or (None, None)
+	gd_no = declared_gd_no or gd_no
 
 	common = {
 		"posting_date": doc.posting_date,
