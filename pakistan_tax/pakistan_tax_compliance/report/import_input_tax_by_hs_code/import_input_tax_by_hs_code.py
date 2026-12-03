@@ -60,6 +60,10 @@ def execute(filters=None):
 			gd_conditions.append(condition)
 			values[key] = filters[key]
 
+	if frappe.db.has_column("Goods Declaration", "migrated_from"):
+		# a voucher brought over into a Goods Declaration is listed once, as the declaration
+		lcv_conditions.append("not exists (select 1 from `tabGoods Declaration` g where g.migrated_from = v.name and g.docstatus = 1)")
+
 	query = f"""
 		select v.name as lcv, 'Landed Cost Voucher' as voucher_type, imp.gd_no as gd_no, v.posting_date,
 			i.item_code, item.customs_tariff_number as hs_code, i.qty,
@@ -75,9 +79,10 @@ def execute(filters=None):
 		query += f"""
 		union all
 		select v.name, 'Goods Declaration', v.gd_no, v.posting_date,
-			i.item_code, l.hs_code, i.qty, i.sales_tax, i.ast, i.income_tax, i.idx
+			i.item_code, coalesce(nullif(l.hs_code, ''), item.customs_tariff_number), i.qty, i.sales_tax, i.ast, i.income_tax, i.idx
 		from `tabGoods Declaration` v
 		join `tabGD Item` i on i.parent = v.name
+		left join `tabItem` item on item.name = i.item_code
 		left join `tabGD HS Line` l on l.parent = v.name and l.idx = i.line_no
 		where {" and ".join(gd_conditions)}
 		"""
