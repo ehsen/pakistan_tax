@@ -47,7 +47,10 @@ extend_bootinfo = "pakistan_tax.boot.boot_session"
 # page_js = {"page" : "public/js/file.js"}
 
 # include js in doctype views
-doctype_js = {"Sales Invoice": "public/js/sales_invoice_fbr.js"}
+doctype_js = {
+	"Sales Invoice": "public/js/sales_invoice_fbr.js",
+	"Purchase Invoice": "public/js/purchase_invoice_import.js",
+}
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
@@ -140,10 +143,15 @@ after_migrate = "pakistan_tax.setup.install.after_migrate"
 doc_events = {
 	"Sales Invoice": {
 		"before_validate": [
+			"pakistan_tax.transactions.resolution.strip_when_not_tax_invoice",
 			"pakistan_tax.transactions.resolution.resolve_templates",
 			"pakistan_tax.transactions.fixed_component.apply_fixed_components",
 		],
-		"validate": "pakistan_tax.transactions.line_taxes.update_line_tax_fields",
+		"validate": [
+			"pakistan_tax.transactions.resolution.cleanup_stray_zero_tax_rows",
+			"pakistan_tax.transactions.resolution.reconcile_ad_hoc_tax_rows",
+			"pakistan_tax.transactions.line_taxes.update_line_tax_fields",
+		],
 		"before_submit": [
 			"pakistan_tax.transactions.submit.validate_and_snapshot",
 			"pakistan_tax.pra.controller.before_submit",
@@ -156,10 +164,14 @@ doc_events = {
 	},
 	"Purchase Invoice": {
 		"before_validate": [
+			"pakistan_tax.transactions.resolution.enforce_import_tax_invoice_flag",
+			"pakistan_tax.transactions.resolution.strip_when_not_tax_invoice",
 			"pakistan_tax.transactions.resolution.resolve_templates",
 			"pakistan_tax.transactions.fixed_component.apply_fixed_components",
 		],
 		"validate": [
+			"pakistan_tax.transactions.resolution.cleanup_stray_zero_tax_rows",
+			"pakistan_tax.transactions.resolution.reconcile_ad_hoc_tax_rows",
 			"pakistan_tax.transactions.line_taxes.update_line_tax_fields",
 			"pakistan_tax.transactions.supplier_tax_reconciliation.reconcile_supplier_tax",
 		],
@@ -177,6 +189,14 @@ doc_events = {
 	},
 	"Item": {
 		"validate": "pakistan_tax.transactions.third_schedule.sync_third_schedule_template",
+	},
+	"Landed Cost Voucher": {
+		"on_submit": "pakistan_tax.tax_ledger.import_posting.on_lcv_submit",
+		"on_cancel": "pakistan_tax.tax_ledger.posting.on_voucher_cancel",
+	},
+	"Goods Declaration": {
+		"on_submit": "pakistan_tax.tax_ledger.import_posting.on_goods_declaration_submit",
+		"on_cancel": "pakistan_tax.tax_ledger.posting.on_voucher_cancel",
 	},
 }
 

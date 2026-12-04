@@ -15,11 +15,13 @@
   "tax_party",
   "party_ntn",
   "section",
+  "tax_authority",
   "wht_rate",
   "section_amounts",
   "taxable_amount",
   "tax_amount",
   "fbr_invoice_no",
+  "gd_no",
   "column_break_b",
   "voucher_type",
   "voucher_no",
@@ -97,6 +99,14 @@
    "options": "WHT Section"
   },
   {
+   "description": "Which authority this tax event belongs to (FBR's own \"Source Authority\" concept) — copied from the source document at posting time, immutable like every other TLE field",
+   "fieldname": "tax_authority",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Tax Authority",
+   "options": "Tax Authority"
+  },
+  {
    "fieldname": "wht_rate",
    "fieldtype": "Link",
    "label": "WHT Rate Scenario",
@@ -122,6 +132,12 @@
    "fieldname": "fbr_invoice_no",
    "fieldtype": "Data",
    "label": "FBR Invoice No"
+  },
+  {
+   "description": "Goods Declaration number — customs' own document reference for import-sourced tax rows (Landed Cost Voucher). Never mixed with fbr_invoice_no: a GD is not an FBR digital-invoicing document.",
+   "fieldname": "gd_no",
+   "fieldtype": "Data",
+   "label": "GD No"
   },
   {
    "fieldname": "column_break_b",

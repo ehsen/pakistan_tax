@@ -7,6 +7,8 @@ stamped on every sync, and rows are closed (valid_upto) when they stop
 appearing. Nothing is edited or deleted — history accumulates.
 """
 
+import json
+import os
 import re
 import time
 
@@ -17,10 +19,23 @@ from pakistan_tax.fbr.client import FBRClient
 
 RATE_LIMIT_SLEEP = 0.4  # FBR allows max 3 calls/second
 
+HS_CODES_DATA_FILE = os.path.join(os.path.dirname(__file__), "data", "hs_codes.json")
+
 
 def _fbr_date(date=None):
 	"""FBR reference APIs expect dd-Mon-YYYY."""
 	return getdate(date or nowdate()).strftime("%d-%b-%Y")
+
+
+def _fbr_fiscal_year_start(for_date):
+	"""Pakistan's sales tax year is fixed by statute to 1 Jul - 30 Jun,
+	independent of whatever accounting Fiscal Year a company has configured.
+	Used to backdate a (transaction type, province) pair's very first synced
+	rate association — the rate was presumably already in force before we
+	started syncing, we just hadn't observed it yet."""
+	d = getdate(for_date)
+	year = d.year if d.month >= 7 else d.year - 1
+	return getdate(f"{year}-07-01")
 
 
 # ---------------------------------------------------------------- provinces
@@ -234,7 +249,18 @@ def _scope_provinces(settings):
 
 
 def sync_rates(client=None, for_date=None):
-	"""SaleTypeToRate snapshot-diff for every (transaction type x scoped province)."""
+	"""SaleTypeToRate snapshot-diff for every (transaction type x scoped province).
+
+	A pair's very first synced association is backdated to the start of the
+	current FBR fiscal year rather than dated to today — the rate was
+	presumably already in force, we just hadn't synced it yet. Once a pair
+	has any history, later new associations are genuinely-observed changes
+	and get dated to the actual sync date.
+
+	A failed HTTP call for a given pair is recorded in summary["errors"] and
+	logged via frappe.log_error rather than silently skipped — and the pair's
+	existing open rows are left untouched either way, so a transient API
+	failure is never mistaken for "this rate no longer applies"."""
 	client = client or FBRClient()
 	for_date = for_date or nowdate()
 	fbr_date = _fbr_date(for_date)
@@ -242,7 +268,8 @@ def sync_rates(client=None, for_date=None):
 	trans_types = frappe.get_all("FBR Transaction Type",
 		fields=["name", "transaction_type_id"])
 
-	summary = {"opened": 0, "closed": 0, "refreshed": 0, "calls": 0, "changes": []}
+	summary = {"opened": 0, "closed": 0, "refreshed": 0, "calls": 0,
+		"changes": [], "errors": []}
 
 	for prov in provinces:
 		for tt in trans_types:
@@ -250,6 +277,9 @@ def sync_rates(client=None, for_date=None):
 			summary["calls"] += 1
 			time.sleep(RATE_LIMIT_SLEEP)
 			if not resp.ok or not isinstance(resp.data, list):
+				summary["errors"].append(
+					f"SaleTypeToRate {tt.name} / {prov['name']}: "
+					f"HTTP {resp.status_code} {(resp.text or '')[:200]}")
 				continue
 
 			returned_rate_names = set()
@@ -261,6 +291,10 @@ def sync_rates(client=None, for_date=None):
 					"valid_upto": ("is", "not set")},
 				fields=["name", "fbr_rate", "last_seen_on"])
 			open_by_rate = {r.fbr_rate: r for r in open_rows}
+			has_history = bool(open_rows) or frappe.db.exists(
+				"FBR Transaction Type Rate",
+				{"transaction_type": tt.name, "province": prov["name"]})
+			first_seen_from = for_date if has_history else _fbr_fiscal_year_start(for_date)
 
 			is_single = len(returned_rate_names) == 1
 			for rate_name in returned_rate_names:
@@ -275,14 +309,15 @@ def sync_rates(client=None, for_date=None):
 						"transaction_type": tt.name,
 						"province": prov["name"],
 						"fbr_rate": rate_name,
-						"valid_from": for_date,
+						"valid_from": first_seen_from,
 						"is_default": 1 if is_single else 0,
 						"source": "Synced",
 						"last_seen_on": for_date,
 					}).insert(ignore_permissions=True)
 					summary["opened"] += 1
 					summary["changes"].append(
-						f"OPENED {tt.name} / {prov['name']} / {rate_name}")
+						f"OPENED {tt.name} / {prov['name']} / {rate_name}"
+						+ ("" if has_history else " (backdated to FBR fiscal year start)"))
 
 			for rate_name, row in open_by_rate.items():
 				if rate_name not in returned_rate_names:
@@ -295,6 +330,9 @@ def sync_rates(client=None, for_date=None):
 	if summary["changes"]:
 		frappe.log_error(title="FBR rate changes detected",
 			message="\n".join(summary["changes"]))
+	if summary["errors"]:
+		frappe.log_error(title="FBR rate sync errors",
+			message="\n".join(summary["errors"]))
 	return summary
 
 
@@ -302,7 +340,15 @@ def sync_rates(client=None, for_date=None):
 
 def sync_sro_chain(client=None, for_date=None):
 	"""For every open rate association: SroSchedule -> FBR SRO (+ dated schedule
-	association) -> SROItem (dated)."""
+	association) -> SROItem (dated).
+
+	A failed HTTP call is recorded in summary["errors"] and logged via
+	frappe.log_error, and the pair/SRO in question is skipped entirely rather
+	than treated as "returned nothing" — previously a failed SroSchedule call
+	fell through into the open/close diff with an empty returned_sros set,
+	which closed every currently-open SRO Schedule row for that pair as if
+	the SRO had genuinely stopped applying. A transient API failure must
+	never be able to do that."""
 	client = client or FBRClient()
 	for_date = for_date or nowdate()
 	fbr_date = _fbr_date(for_date)
@@ -313,7 +359,7 @@ def sync_sro_chain(client=None, for_date=None):
 		fields=["fbr_rate", "province"])
 	seen_pairs = {(p.fbr_rate, p.province) for p in pairs}
 
-	summary = {"sro_opened": 0, "sro_closed": 0, "items_opened": 0, "calls": 0}
+	summary = {"sro_opened": 0, "sro_closed": 0, "items_opened": 0, "calls": 0, "errors": []}
 	synced_sros = set()
 
 	for rate_name, prov_name in seen_pairs:
@@ -322,22 +368,27 @@ def sync_sro_chain(client=None, for_date=None):
 		resp = client.sro_schedule(rate_id, fbr_date, prov_code)
 		summary["calls"] += 1
 		time.sleep(RATE_LIMIT_SLEEP)
+		if not resp.ok or not isinstance(resp.data, list):
+			summary["errors"].append(
+				f"SroSchedule {rate_name} / {prov_name}: "
+				f"HTTP {resp.status_code} {(resp.text or '')[:200]}")
+			continue
+
 		returned_sros = set()
-		if resp.ok and isinstance(resp.data, list):
-			for row in resp.data:
-				sro_id = row.get("srO_ID")
-				desc = (row.get("srO_DESC") or "").strip()
-				if sro_id is None:
-					continue
-				sro_name = frappe.db.get_value("FBR SRO", {"sro_id": sro_id})
-				if not sro_name:
-					sro_name = frappe.get_doc({"doctype": "FBR SRO", "sro_id": sro_id,
-						"sro_desc": desc, "last_seen_on": for_date}).insert(
-						ignore_permissions=True).name
-				else:
-					frappe.db.set_value("FBR SRO", sro_name, "last_seen_on", for_date,
-						update_modified=False)
-				returned_sros.add(sro_name)
+		for row in resp.data:
+			sro_id = row.get("srO_ID")
+			desc = (row.get("srO_DESC") or "").strip()
+			if sro_id is None:
+				continue
+			sro_name = frappe.db.get_value("FBR SRO", {"sro_id": sro_id})
+			if not sro_name:
+				sro_name = frappe.get_doc({"doctype": "FBR SRO", "sro_id": sro_id,
+					"sro_desc": desc, "last_seen_on": for_date}).insert(
+					ignore_permissions=True).name
+			else:
+				frappe.db.set_value("FBR SRO", sro_name, "last_seen_on", for_date,
+					update_modified=False)
+			returned_sros.add(sro_name)
 
 		open_rows = frappe.get_all("FBR SRO Schedule",
 			filters={"fbr_rate": rate_name, "province": prov_name,
@@ -371,6 +422,8 @@ def sync_sro_chain(client=None, for_date=None):
 			summary["calls"] += 1
 			time.sleep(RATE_LIMIT_SLEEP)
 			if not iresp.ok or not isinstance(iresp.data, list):
+				summary["errors"].append(
+					f"SROItem {sro_name}: HTTP {iresp.status_code} {(iresp.text or '')[:200]}")
 				continue
 			for item in iresp.data:
 				item_id = item.get("srO_ITEM_ID")
@@ -388,10 +441,13 @@ def sync_sro_chain(client=None, for_date=None):
 						"valid_from": for_date, "last_seen_on": for_date}).insert(
 						ignore_permissions=True)
 					summary["items_opened"] += 1
+
+	if summary["errors"]:
+		frappe.log_error(title="FBR SRO sync errors", message="\n".join(summary["errors"]))
 	return summary
 
 
-# ---------------------------------------------------------------- HS UOM
+# ---------------------------------------------------------------- HS Code
 
 def ensure_customs_tariff_number(hs_code, description=None):
 	"""Item.customs_tariff_number is a Link — the record must exist."""
@@ -404,12 +460,69 @@ def ensure_customs_tariff_number(hs_code, description=None):
 	return hs_code
 
 
+def sync_hs_codes(rows=None, file_path=None, batch_size=200):
+	"""Bulk create/update Customs Tariff Number records from a full HS code
+	list (FBR's HS code reference export — a list of {hS_CODE, description}
+	dicts; hs_code/description also accepted). Idempotent — safe to re-run
+	whenever FBR publishes an updated list.
+
+	Defaults to the bundled fbr/data/hs_codes.json snapshot (called from
+	after_install/after_migrate so every site gets it without a manual step);
+	pass file_path/rows to load a fresher export instead.
+
+	Existing rows get their description updated only when it actually
+	changed, so re-running this doesn't touch modified/unmodified timestamps
+	for the other ~7000 unaffected rows.
+	"""
+	if rows is None:
+		with open(file_path or HS_CODES_DATA_FILE) as f:
+			rows = json.load(f)
+
+	existing = {
+		row.name: row.description
+		for row in frappe.db.get_all(
+			"Customs Tariff Number", fields=["name", "description"], limit_page_length=0
+		)
+	}
+
+	summary = {"inserted": 0, "updated": 0, "unchanged": 0, "skipped": 0, "total": len(rows)}
+	for i, row in enumerate(rows, 1):
+		hs_code = (row.get("hS_CODE") or row.get("hs_code") or "").strip()
+		description = (row.get("description") or "").strip()
+		if not hs_code:
+			summary["skipped"] += 1
+			continue
+
+		if hs_code not in existing:
+			frappe.get_doc({
+				"doctype": "Customs Tariff Number",
+				"tariff_number": hs_code,
+				"description": description or hs_code,
+			}).insert(ignore_permissions=True)
+			summary["inserted"] += 1
+		elif description and description != existing[hs_code]:
+			frappe.db.set_value("Customs Tariff Number", hs_code, "description",
+				description, update_modified=False)
+			summary["updated"] += 1
+		else:
+			summary["unchanged"] += 1
+
+		if i % batch_size == 0:
+			frappe.db.commit()
+
+	frappe.db.commit()
+	return summary
+
+
 def sync_hs_uom(hs_code, annexure_id=3, client=None):
 	"""On-demand: fetch and cache the FBR-allowed UOM(s) for an HS code."""
 	client = client or FBRClient()
 	ensure_customs_tariff_number(hs_code)
 	resp = client.hs_uom(hs_code, annexure_id)
 	if not resp.ok or not isinstance(resp.data, list):
+		frappe.log_error(title="FBR HS UOM sync failed",
+			message=f"hs_code={hs_code} annexure_id={annexure_id} "
+				f"HTTP {resp.status_code} {(resp.text or '')[:500]}")
 		return None
 	results = []
 	for row in resp.data:
@@ -448,33 +561,80 @@ def sync_all():
 
 
 def daily_sync():
-	"""Scheduler entry point — no-op unless an enabled FBR Settings exists.
+	"""Scheduler entry point — no-op (beyond status stamping) unless an
+	enabled FBR Settings exists.
 
 	Reference data (provinces/transaction types/UOMs/rates/SRO chain) is
 	global, so it's synced once. Item Tax Template generation is per-company
 	(pk_is_fbr_generated templates carry a company), so it runs once per
 	company with an enabled FBR Settings, isolated so one company's failure
-	doesn't block another's."""
-	companies = frappe.get_all("FBR Settings", filters={"is_enabled": 1}, pluck="company")
-	if not companies:
+	doesn't block another's.
+
+	Every FBR Settings doc — enabled or not — gets last_sync_on/status/
+	summary stamped, so "disabled", "ran and failed" and "ran and
+	succeeded" are visible on the form instead of only in Error Log/FBR Api
+	Log."""
+	all_settings = frappe.get_all("FBR Settings", fields=["name", "company", "is_enabled"])
+	if not all_settings:
 		return
+
+	for setting in all_settings:
+		if not setting.is_enabled:
+			frappe.db.set_value("FBR Settings", setting.name, {
+				"last_sync_on": now_datetime(),
+				"last_sync_status": "Skipped (Disabled)",
+				"last_sync_summary": "Daily sync did not run: is_enabled is off.",
+			}, update_modified=False)
+
+	enabled = [s for s in all_settings if s.is_enabled]
+	if not enabled:
+		return
+
+	reference_error = None
+	partial_errors = []
 	try:
 		client = FBRClient()
 		sync_provinces(client)
 		sync_transaction_types(client)
 		sync_uoms(client)
-		sync_rates(client)
-		sync_sro_chain(client)
+		partial_errors += sync_rates(client).get("errors", [])
+		partial_errors += sync_sro_chain(client).get("errors", [])
 	except Exception:
-		frappe.log_error(title="FBR daily sync failed", message=frappe.get_traceback())
+		reference_error = frappe.get_traceback()
+		frappe.log_error(title="FBR daily sync failed", message=reference_error)
+
+	# individual failed HTTP calls inside sync_rates/sync_sro_chain are already
+	# logged there (frappe.log_error) — surfaced here too so a run with no hard
+	# exception still shows up as something other than a clean "Success"
+	status_note = (f" ({len(partial_errors)} FBR API call(s) failed, "
+		"see Error Log)" if partial_errors else "")
 
 	from pakistan_tax.tax_config.template_generator import (
 		generate_item_tax_templates, update_transaction_type_defaults)
 
-	for company in companies:
+	for setting in enabled:
+		if reference_error:
+			frappe.db.set_value("FBR Settings", setting.name, {
+				"last_sync_on": now_datetime(),
+				"last_sync_status": "Failed",
+				"last_sync_summary": reference_error[:1000],
+			}, update_modified=False)
+			continue
 		try:
-			generate_item_tax_templates(company)
-			update_transaction_type_defaults(company)
+			generate_item_tax_templates(setting.company)
+			update_transaction_type_defaults(setting.company)
+			frappe.db.set_value("FBR Settings", setting.name, {
+				"last_sync_on": now_datetime(),
+				"last_sync_status": "Success (Partial Errors)" if partial_errors else "Success",
+				"last_sync_summary":
+					f"Reference data + Item Tax Templates synced.{status_note}",
+			}, update_modified=False)
 		except Exception:
+			tb = frappe.get_traceback()
 			frappe.log_error(title="FBR Item Tax Template generation failed",
-				message=f"company={company}\n{frappe.get_traceback()}")
+				message=f"company={setting.company}\n{tb}")
+			frappe.db.set_value("FBR Settings", setting.name, {
+				"last_sync_on": now_datetime(),
+				"last_sync_status": "Failed",
+				"last_sync_summary": tb[:1000],
+			}, update_modified=False)

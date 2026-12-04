@@ -10,7 +10,71 @@ Precedence (most specific wins — mirrors native selection):
 Documents with pk_is_tax_invoice = 0 are skipped entirely (§3.9)."""
 
 import frappe
-from frappe.utils import getdate
+from frappe.utils import flt, getdate
+
+
+def enforce_import_tax_invoice_flag(doc, method=None):
+	"""before_validate on Purchase Invoice, every save — not a one-time
+	default. A foreign supplier doesn't charge Pakistani sales tax on the
+	commercial invoice itself; that ST is captured separately at the customs
+	stage via the Landed Cost Voucher (tax_ledger/import_posting.py). So an
+	Import-type Purchase Invoice is never a tax invoice, unconditionally —
+	this re-asserts pk_is_tax_invoice = 0 on every save for as long as the
+	type is Import, even if a user (or another integration) re-checks the
+	box in between."""
+	if doc.get("custom_purchase_invoice_type") == "Import":
+		doc.pk_is_tax_invoice = 0
+
+
+def strip_when_not_tax_invoice(doc, method=None):
+	"""before_validate, i.e. BEFORE the controller's own
+	calculate_taxes_and_totals runs — this works WITH the native ERPNext tax
+	mechanism rather than overriding its output: by clearing
+	item_tax_template/item_tax_rate and any existing taxes rows up front,
+	there is simply nothing left for the engine to compute a tax line from,
+	so it naturally totals to zero on its own. No post-hoc override of
+	grand_total/taxes needed. Documents with pk_is_tax_invoice = 0 are
+	skipped entirely (§3.9) — this is what makes that actually true.
+
+	Cleared to "" / "{}", never None: accounts_controller.set_missing_item_details
+	only re-fetches a field from the Item master when the row's current
+	value is exactly None (`item.get(fieldname) is None`) — an empty string
+	reads as "deliberately blank" and survives, where None reads as
+	"missing" and gets silently refilled from the item's own Item Tax
+	Template before calculate_taxes_and_totals ever runs."""
+	if doc.get("pk_is_tax_invoice"):
+		return
+
+	for row in doc.get("items", []):
+		row.item_tax_template = ""
+		row.item_tax_rate = "{}"
+
+	if doc.get("taxes"):
+		doc.taxes = []
+
+
+def cleanup_stray_zero_tax_rows(doc, method=None):
+	"""validate, after the controller's own calculate_taxes_and_totals — mops
+	up the one native path strip_when_not_tax_invoice can't preempt from
+	before_validate: AccountsController.append_taxes_from_item_tax_template()
+	(gated by Accounts Settings > "Add Taxes and Charges from Item Tax
+	Template") transiently repopulates item_tax_rate from the Item's own
+	template between two of ERPNext's own internal steps, appending a
+	zero-rate tax row before update_item_tax_map() resets the map back to
+	empty — reachable for API/Python-created Import invoices that skip the
+	client-side guard (tax_row_direction.js), not through the desk form.
+	Never touches a row with a real amount: only removes rows ERPNext
+	itself flagged set_by_item_tax_template AND computed to exactly zero."""
+	if doc.get("pk_is_tax_invoice"):
+		return
+
+	stray = {row.name for row in doc.get("taxes", [])
+		if row.get("set_by_item_tax_template") and not flt(row.get("tax_amount"))}
+	if not stray:
+		return
+
+	doc.taxes = [row for row in doc.taxes if row.name not in stray]
+	doc.calculate_taxes_and_totals()
 
 
 def _direction_accounts(company):
@@ -155,6 +219,7 @@ def _reconcile_ad_hoc_tax_rows(doc):
 	# only exist on Purchase Taxes and Charges, not Sales
 	incomplete = [row for row in doc.taxes
 		if not row.get("charge_type") or not row.get("description")
+		or not row.get("pk_tax_category")
 		or (is_purchase and (not row.get("category") or not row.get("add_deduct_tax")))]
 	if not incomplete:
 		return
@@ -214,3 +279,27 @@ def resolve_templates(doc, method=None):
 				row.pk_sro_item_serial = app.sro_item_serial
 
 	_reconcile_ad_hoc_tax_rows(doc)
+
+
+def reconcile_ad_hoc_tax_rows(doc, method=None):
+	"""validate, after the controller's own calculate_taxes_and_totals has
+	already run once — the before_validate call inside resolve_templates()
+	filters doc.taxes too early to catch rows core adds later from the same
+	save. That gap is real whenever an item's only route to its tax template
+	is pakistan_tax's own FBR Transaction Type fallback (_from_transaction_type):
+	the browser's plain client-side item-tax fetch can't see that fallback,
+	so doc.taxes reaches the server empty, and if the company also has no
+	Purchase/Sales header template (_apply_header_template no-ops too),
+	AccountsController.set_taxes_and_charges() still sees an empty doc.taxes
+	and calls append_taxes_from_item_tax_template() — which appends one row
+	per account key in the item's tax map with zero directional awareness.
+	A template that legitimately carries both the Output and Input account
+	for the same rate gets both appended. Re-running the same directional
+	filter here, after that point, catches what the before_validate call
+	could not."""
+	if not doc.get("pk_is_tax_invoice"):
+		return
+	before = len(doc.get("taxes") or [])
+	_reconcile_ad_hoc_tax_rows(doc)
+	if len(doc.get("taxes") or []) != before:
+		doc.calculate_taxes_and_totals()

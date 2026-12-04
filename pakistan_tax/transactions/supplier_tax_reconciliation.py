@@ -26,10 +26,15 @@ reset_item_wise_tax_details() (taxes_and_totals.py) preserves exactly those
 entries for dont_recompute_tax rows instead of recomputing them, while the
 row's own tax_amount is never reset for Actual charge type — it is read as
 direct input, so the diff we set is exactly what lands in the grand total.
-The correction posts to its own dedicated account (auto-created next to the
-base account it corrects): item_tax_rate is a flat {account_head: rate} map,
-so two rows sharing one account could not each carry a different override
-anyway.
+
+The correction posts to the SAME account as the base row it corrects, not a
+side "Rounding Adjustment" account — a rounding-off account for sales tax
+generally isn't a real account in these books, and there's no engine reason
+to invent one: charge_type "Actual" never consults item_tax_rate (that
+{account_head: rate} map only matters to rate-driven charge types), and v16
+keys the item-wise breakup by (item_row, tax_row) rather than by account, so
+two rows sharing one account_head don't collide. The two rows are told apart
+by pk_tax_category (base vs "... Rounding Adjustment"), not by account.
 """
 
 import frappe
@@ -123,28 +128,6 @@ def _find_base_row(doc, base_category):
 	return None
 
 
-def _get_adjustment_account(base_account_head):
-	"""A dedicated account for the correction row, auto-created next to the
-	base account. Not cosmetic: item_tax_rate is a flat {account_head: rate}
-	map, so the base rate row and a correction row cannot share one account —
-	whichever wrote the map entry last would win for both rows."""
-	base = frappe.get_cached_doc("Account", base_account_head)
-	name = f"{base.account_name} - Rounding Adjustment"
-	existing = frappe.db.get_value("Account", {"company": base.company, "account_name": name})
-	if existing:
-		return existing
-	acc = frappe.get_doc({
-		"doctype": "Account",
-		"account_name": name,
-		"parent_account": base.parent_account,
-		"company": base.company,
-		"account_type": base.account_type,
-		"is_group": 0,
-	})
-	acc.insert(ignore_permissions=True)
-	return acc.name
-
-
 def _get_adjustment_row(doc, check):
 	base_row = _find_base_row(doc, check["base_category"])
 	if not base_row:
@@ -152,13 +135,19 @@ def _get_adjustment_row(doc, check):
 			"No {0} tax row found on this invoice to reconcile against"
 		).format(check["label"]))
 
-	adjustment_account = _get_adjustment_account(base_row.account_head)
+	# identified by pk_tax_category, not account_head — this row deliberately
+	# shares the base row's account (see module docstring). Correct it in
+	# place for rows created before that was true (older drafts, sites
+	# upgraded from before this fix) rather than leaving them stuck on
+	# whatever dedicated account they were first created against.
 	for row in doc.get("taxes", []):
-		if row.account_head == adjustment_account:
+		if row.get("pk_tax_category") == check["adjustment_category"]:
+			if row.account_head != base_row.account_head:
+				row.account_head = base_row.account_head
 			return row
 	return doc.append("taxes", {
 		"charge_type": "Actual",
-		"account_head": adjustment_account,
+		"account_head": base_row.account_head,
 		"cost_center": base_row.get("cost_center"),
 		"category": base_row.get("category") or "Total",
 		"tax_amount": 0,
